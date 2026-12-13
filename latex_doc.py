@@ -1702,7 +1702,7 @@ class Builder:
                 self.r.define_label(lab, number, th.display)
                 block["labels"].append(lab)
         elif env == "proof":
-            block.update(display="Proof", title_html=self.r.render(opt) if opt else "")
+            block.update(display="Proof", style="definition", title_html=self.r.render(opt) if opt else "")
         elif env == "abstract":
             block.update(display="Abstract", style="definition")
         elif env == "thebibliography":
