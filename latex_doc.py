@@ -398,6 +398,61 @@ BIBCITE_RE = re.compile(r"\\bibcite\{([^}]*)\}\{([^}]*)\}")
 TOC_RE = re.compile(r"\\contentsline\s*\{(section|subsection|subsubsection)\}\{\\numberline\s*\{([^}]*)\}")
 
 
+def toc_title(line: str, start: int) -> str:
+    """The rest of a \\contentsline title after its \\numberline{...}, up to the closing brace."""
+    depth, k = 1, start
+    while k < len(line):
+        c = line[k]
+        if c == "\\":
+            k += 2
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return line[start:k]
+        k += 1
+    return line[start:]
+
+
+def toc_title_key(title: str) -> str:
+    """A loose key for matching a heading in the source with its entry in the last build."""
+    t = re.sub(r"\\[A-Za-z@]+\*?", " ", title or "")
+    return re.sub(r"[^0-9a-z]+", "", t.lower())
+
+
+def next_label(label: str) -> str:
+    """The label after this one in the same style: B after A, 4 after 3, C.2 after C.1."""
+    m = re.search(r"(\d+|[A-Za-z])$", label)
+    if not m:
+        return label
+    last = m.group(1)
+    nxt = str(int(last) + 1) if last.isdigit() else chr(ord(last) + 1)
+    return label[: m.start()] + nxt
+
+
+def label_kind(label: str) -> str:
+    return "" if not label else ("digit" if label[-1].isdigit() else "letter")
+
+
+def child_styles(order: list) -> dict:
+    """From the last build's contents: how the first subsection under a parent is numbered,
+    keyed by level and whether the parent's number ends in a digit or a letter. The value
+    says whether the parent's number is a prefix (C.1) or not (A), and the first number."""
+    styles, last, prev_level = {}, {}, 0
+    for level, num, _key in order:
+        if level >= 2 and prev_level == level - 1:
+            parent = last.get(level - 1, "")
+            key = (level, label_kind(parent))
+            if parent and key not in styles:
+                with_parent = num.startswith(parent + ".")
+                styles[key] = (with_parent, num[len(parent) + 1:] if with_parent else num)
+        last[level] = num
+        prev_level = level
+    return styles
+
+
 def read_aux(path: str, prefix: str = "", toc: dict | None = None):
     """Labels and citation numbers from a LaTeX .aux file; optionally the numbering of
     sections in order (from the table-of-contents lines), keyed by level."""
@@ -414,7 +469,9 @@ def read_aux(path: str, prefix: str = "", toc: dict | None = None):
                 if toc is not None:
                     m = TOC_RE.search(line)
                     if m and m.group(2).strip():  # skip unnumbered entries such as "Contents"
-                        toc.setdefault(SECTION_LEVELS[m.group(1)], []).append(m.group(2).strip())
+                        entry = (m.group(2).strip(), toc_title_key(toc_title(line, m.end())))
+                        toc.setdefault(SECTION_LEVELS[m.group(1)], []).append(entry)
+                        toc.setdefault("order", []).append((SECTION_LEVELS[m.group(1)],) + entry)
     return labels, cites
 
 
@@ -438,6 +495,9 @@ class Numbering:
         self.float_within = float_within or {}
         self.floats = {"figure": 0, "table": 0}
         self.toc = toc or {}
+        self.toc_pos: dict[int, int] = {}  # per level: entries of the last build already matched
+        self.stale = False  # the document's sections no longer match the last build's
+        self.child_style = child_styles(self.toc.get("order", []))
         self.counts = {1: 0, 2: 0, 3: 0}  # numbered sections seen at each level
         self.labels = {1: "", 2: "", 3: ""}
         self.appendix = False
@@ -450,7 +510,8 @@ class Numbering:
             if t.within:
                 self.within[t.counter] = t.within
 
-    def bump_section(self, level: int) -> str:
+    def bump_section(self, level: int, title: str | None = None) -> str:
+        previous = self.labels[level]  # the last sibling's number, "" at the start of a parent
         self.counts[level] += 1
         for deeper in range(level + 1, 4):
             self.labels[deeper] = ""
@@ -466,9 +527,30 @@ class Numbering:
                 if w == "section":
                     self.floats[kind] = 0
         listed = self.toc.get(level, [])
+        label = None
         idx = self.counts[level] - 1
-        if idx < len(listed):
-            label = listed[idx]
+        if title is None:
+            if idx < len(listed):
+                label = listed[idx][0]
+        elif level == 1:
+            # Use the last build's number while its sections still match the document in order;
+            # after the first heading added, removed or moved since, count instead.
+            pos = self.toc_pos.get(1, 0)
+            if not self.stale and pos < len(listed) and listed[pos][1] == toc_title_key(title):
+                label, self.toc_pos[1] = listed[pos][0], pos + 1
+            else:
+                self.stale = True
+        else:
+            # Subsections are counted, in the numbering style the last build used under such a parent.
+            parent = self.labels[level - 1]
+            style = self.child_style.get((level, label_kind(parent)))
+            if previous and style:
+                label = next_label(previous)
+            elif style:
+                with_parent, first = style
+                label = (parent + "." if with_parent else "") + first
+        if label is not None:
+            pass
         elif level == 1:
             label = chr(ord("A") + self.app_count - 1) if self.appendix else str(self.counts[1] - self.app_count)
         else:
@@ -1622,7 +1704,7 @@ class Builder:
         bid = self.new_id()
         self.r.current_block = bid
         self.r.labels_in_block = []
-        number = None if starred else self.r.num.bump_section(level)
+        number = None if starred else self.r.num.bump_section(level, title)
         consumed = [line]
         rest = s[j:]
         k = i + 1
