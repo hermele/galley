@@ -372,9 +372,11 @@ def parse_preamble(lines: list[Line]) -> Preamble:
             elif ctr.strip() in ("figure", "table"):
                 pre.float_within[ctr.strip()] = parent.strip()
         elif name == "title":
+            _, j = read_optional(text, j)
             arg, j = read_arg(text, j)
             pre.title = arg
         elif name == "date":
+            _, j = read_optional(text, j)
             arg, j = read_arg(text, j)
             pre.date = arg
         elif name == "author":
