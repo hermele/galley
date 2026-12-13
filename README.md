@@ -66,7 +66,10 @@ galley opens the document in your browser (at `http://127.0.0.1:8765/`, or the n
 | Discuss a section | **+** next to the section heading |
 | Discuss the whole document | **Discuss document** in the top bar |
 | Get an edit proposed | Type the request and press **Suggest edit**; then **Accept edit** or **Reject** |
-| Edit the LaTeX yourself | Open a passage, **Edit source**, then **Save to file** (Cmd/Ctrl-S) |
+| Edit the LaTeX yourself | Click a paragraph (or a theorem's heading) to edit it in place, then **Save** (Cmd/Ctrl-S; Esc cancels). Or open a passage in the sidebar, **Edit source**, then **Save to file** |
+| Check a passage for typos | **Check typos** under the in-place editor: saves, then asks the agent for typo fixes only, which you accept or reject |
+| Undo a change | **Undo** in the top bar reverts the last accepted edit, hand edit or cleared marking of this run, newest first (up to 50), unless the file changed since |
+| Stop the agent | **Stop** next to "is working…" in the sidebar |
 | Save a note without an agent | **Comment** |
 | Find the passage the sidebar is discussing | **Show in text** in the sidebar header, or Cmd-Shift-L (Ctrl-Shift-L; shown on the button) |
 | Choose the agent and how hard it thinks | **Agent** and **Thinking** in the top bar |

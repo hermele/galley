@@ -310,7 +310,11 @@ async function loadDoc(keep) {
   watchFigures();
   const page = `<div class="page">${setupBanner(doc)}<div class="doc-title">${doc.title_html}</div>${doc.authors_html ? `<div class="doc-authors">${doc.authors_html}</div>` : ""}<div class="doc-date">${doc.date_html || esc(doc.date)}</div>${renderBlocks(doc.blocks)}</div>`;
   const main = $("#doc");
+  // Take an open in-place editor out and put it back in one step, so no typing is lost.
+  const ip = snapshotInplace();
+  S.inplace = null;
   main.innerHTML = page;
+  if (ip) restoreInplace(ip);
   main.classList.toggle("filtered", S.filtered);
   renderToc(doc.blocks);
   matchAnnotations();
@@ -320,6 +324,7 @@ async function loadDoc(keep) {
   loadDiagrams();
   if (keep) window.scrollTo(0, scrollY);
   else if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
+  updateUndo();
   if (keep && S.current) {
     if (S.current === "document") openPanel("document", S.selection, true);
     else {
@@ -631,9 +636,10 @@ async function openPanel(id, selection = "", keepThread = false) {
   }
   $("#compose-text").placeholder = isDoc ? "Discuss the whole document, e.g. a global change of notation…"
     : isSection ? "Ask about this section, or describe an edit to it…" : "Ask about this passage, or describe the edit you want…";
+  const keepPos = keepThread ? panelScroll() : null;
   renderHistory();
   renderThread();
-  $("#panel").scrollTop = 0;
+  if (keepPos) restorePanelScroll(keepPos); else $("#panel").scrollTop = 0;
   if (!keepThread) $("#compose-text").focus({ preventScroll: true });
 }
 
@@ -659,7 +665,8 @@ function renderHistory() {
   const active = saved.filter((a) => !a.archived);
   const archived = saved.filter((a) => a.archived);
   const shown = S.showArchived ? saved : active;
-  if (!saved.length) { box.innerHTML = ""; return; }
+  const pos = panelScroll();
+  if (!saved.length) { box.innerHTML = ""; restorePanelScroll(pos); return; }
   const links = [];
   if (active.length > 1) links.push(`<a href="#" data-archive-here>archive all here</a>`);
   if (archived.length) links.push(`<a href="#" data-toggle-archived>${S.showArchived ? "hide" : "show"} ${archived.length} archived</a>`);
@@ -675,25 +682,42 @@ function renderHistory() {
       ${a.refused && a.refused.length ? `<div class="problem">Refused: changes to ${a.refused.map((f) => `<code>${esc(f)}</code>`).join(", ")}, which are not source files of the document.</div>` : ""}
       ${a.diff ? `<details><summary>proposed diff</summary>${renderDiff(a.diff)}</details>` : ""}</div>`;
   }).join("");
-  typeset(box);
+  restorePanelScroll(pos);
+  typeset(box).then(() => restorePanelScroll(pos));
 }
 
+// Re-rendering the sidebar replaces its HTML (and MathJax then changes heights), which made the
+// panel jump. Keep the reader where they were, or at the bottom if they were following along.
+function panelScroll() {
+  const p = $("#panel");
+  return { top: p.scrollTop, atBottom: p.scrollHeight - p.scrollTop - p.clientHeight < 40 };
+}
+function restorePanelScroll(pos, follow = false) {
+  const p = $("#panel");
+  p.scrollTop = follow && pos.atBottom ? p.scrollHeight : pos.top;
+}
 function renderThread() {
   const box = $("#panel-thread");
+  const pos = panelScroll();
+  const open = new Set([...box.querySelectorAll("details[data-job][open]")].map((d) => d.dataset.job));
   const msgs = S.threads.get(anchorKey(S.currentAnchor)) || [];
   box.innerHTML = msgs.map((m) => {
     const agentLabel = m.agentLabel || S.doc.agents[m.agent] || m.agent;
     let body = "";
     if (m.status === "running") {
-      body = `<div class="muted"><span class="spinner"></span>${esc(agentLabel)} is working…</div>` +
-        (m.progress ? `<details><summary>agent output</summary><pre>${esc(m.progress.slice(-3000))}</pre></details>` : "");
+      body = `<div class="muted working"><span class="spinner"></span>${esc(agentLabel)} is working… <button class="small-btn" data-stop="${m.job}" title="Stop the agent; nothing is changed">Stop</button></div>` +
+        `<details data-job="${m.job}"${open.has(m.job) ? " open" : ""}${m.progress ? "" : " hidden"}><summary>agent output</summary><pre>${esc((m.progress || "").slice(-3000))}</pre></details>`;
+    } else if (m.status === "stopping") {
+      body = `<div class="muted"><span class="spinner"></span>Stopping…</div>`;
+    } else if (m.status === "stopped") {
+      body = `<div class="muted small">Stopped. Nothing was changed.</div>`;
     } else if (m.status === "error") {
       body = `<div class="problem">${esc(m.error)}</div>`;
     } else if (m.status === "done") {
       body = `<div class="answer">${md(m.answer)}</div>`;
       if (m.proposal) {
         const p = m.proposal;
-        const problems = (p.problems || []).filter((x) => !x.startsWith("edit refused:"));
+        const problems = (p.problems || []).filter((x) => !x.startsWith("edit refused:") && !(x === "no edit blocks found in the reply" && m.answer));
         body += problems.length ? `<div class="problem">${esc(problems.join("; "))}</div>` : "";
         body += renderRefused(p.refused);
         if (p.diff) body += renderDiff(p.diff);
@@ -709,7 +733,26 @@ function renderThread() {
       ${m.selection ? `<div class="small muted">“${esc(m.selection.slice(0, 200))}”</div>` : ""}
       <div class="msg-text"><strong>${esc(m.question || (m.mode === "suggest" ? "(suggest an improvement)" : "(explain this)"))}</strong></div>${body}</div>`;
   }).join("");
-  typeset(box);
+  restorePanelScroll(pos, true);
+  typeset(box).then(() => restorePanelScroll(pos, true));
+}
+
+// While an agent works, update only its output box, so the panel is not rebuilt under the reader.
+function updateProgress(msg) {
+  const d = document.querySelector(`#panel-thread details[data-job="${msg.job}"]`);
+  if (!d) return renderThread();
+  const pre = d.querySelector("pre");
+  const stick = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 20;
+  pre.textContent = (msg.progress || "").slice(-3000);
+  if (stick) pre.scrollTop = pre.scrollHeight;
+  d.hidden = !msg.progress;
+}
+
+async function stopJob(job) {
+  for (const msgs of S.threads.values()) for (const m of msgs) if (m.job === job && m.status === "running") m.status = "stopping";
+  renderThread();
+  const r = await api("/api/stop", { job });
+  if (r.error) toast(r.error, 5000);
 }
 
 const WRAP_PHRASE = /^\s*(please\s+)?(log (this|that|it)|wrap(\s+it)?[\s-]*up)\s*(please)?\s*[.!]?\s*$/i;
@@ -748,12 +791,19 @@ async function poll(job, key) {
   if (!msg) return;
   const j = await api(`/api/job/${job}`);
   if (j.error && !j.status) { msg.status = "error"; msg.error = j.error; }
-  else { msg.agentLabel = j.agent_label; msg.status = j.status; msg.progress = j.progress; msg.answer = j.answer; msg.error = j.error; msg.proposal = j.proposal; }
-  if (anchorKey(S.currentAnchor) === key) {
-    if (msg.status !== "running" || msg._lastProgress !== msg.progress) renderThread();
-    msg._lastProgress = msg.progress;
+  else {
+    const wasStopping = msg.status === "stopping";
+    msg.agentLabel = j.agent_label; msg.status = wasStopping && j.status === "running" ? "stopping" : j.status;
+    msg.progress = j.progress; msg.answer = j.answer; msg.error = j.error; msg.proposal = j.proposal;
   }
-  if (msg.status === "running") setTimeout(() => poll(job, key), 1500);
+  const busy = msg.status === "running" || msg.status === "stopping";
+  if (anchorKey(S.currentAnchor) === key) {
+    if (msg.status !== msg._lastStatus) renderThread();
+    else if (msg.status === "running" && msg._lastProgress !== msg.progress) updateProgress(msg);
+    msg._lastProgress = msg.progress;
+    msg._lastStatus = msg.status;
+  }
+  if (busy) setTimeout(() => poll(job, key), 1500);
   else if (msg.status === "done") { await refreshAnnotations(); if (anchorKey(S.currentAnchor) !== key) toast("An answer arrived for another passage."); }
 }
 
@@ -782,6 +832,156 @@ async function decide(job, accept) {
   }
 }
 
+// ---------------------------------------------------------------- undo
+
+// galley remembers the changes it wrote in this run (accepted edits, hand edits, cleared marking);
+// Undo reverts the newest one, if its files have not changed since.
+async function updateUndo() {
+  const r = await api("/api/undo");
+  const b = $("#btn-undo");
+  b.disabled = !r.count;
+  b.title = r.count ? `Undo the ${r.label}` : "Nothing to undo";
+}
+
+async function undo() {
+  const b = $("#btn-undo");
+  b.disabled = true;
+  const r = await api("/api/undo", {});
+  if (!r.ok) { updateUndo(); return toast(r.error || "Could not undo.", 6000); }
+  if (r.job) for (const msgs of S.threads.values()) for (const m of msgs) if (m.job === r.job && m.proposal) m.proposal.state = "undone";
+  await loadDoc(true);
+  if (S.current) renderThread();
+  toast("Undid the " + r.undone + ".", 4000);
+}
+
+// ---------------------------------------------------------------- in-place editing
+
+// Clicking a paragraph (or a theorem's heading) replaces it with an editor for its LaTeX, as wide
+// as the text column. Save writes it (and can be undone); Check typos saves, then asks the agent
+// for typo fixes only, shown as a diff in the sidebar.
+
+const TYPO_REQUEST = "Check this passage for typos only: misspellings, repeated or missing words, punctuation and " +
+  "grammar slips, and LaTeX typos (unbalanced braces, misspelled commands). Do not change wording, style, notation " +
+  "or mathematics. If there are no typos, say so and propose no edit.";
+
+function inplaceTarget(ev) {
+  if (ev.target.closest("a, button, input, textarea, select, summary, details, .inplace, .diagram, .sec-head, .kind-proof > .env-head, .setup-banner")) return null;
+  const sel = window.getSelection();
+  if (sel && !sel.isCollapsed) return null;
+  const el = ev.target.closest("[data-blk]");
+  if (!el) return null;
+  const a = anchorOf(el.dataset.blk);
+  return a && a.file && a.kind !== "section" && a.kind !== "document" ? el.dataset.blk : null;
+}
+
+function growTextarea(ta) {
+  ta.style.height = "auto";
+  ta.style.height = Math.max(ta.scrollHeight + 4, 120) + "px";
+}
+
+async function startInplace(id, preset = null) {
+  if (S.inplace) { if (S.inplace.id === id) return; if (!closeInplace()) return; }
+  const el = document.getElementById(id);
+  const a = anchorOf(id);
+  if (!el || !a) return;
+  let original = preset?.original, text = preset?.text;
+  if (!preset) {
+    const src = await api(`/api/source?file=${encodeURIComponent(a.file)}&start=${a.start}&end=${a.end}`);
+    if (src.error) return toast(src.error, 5000);
+    original = text = src.text ?? "";
+  }
+  const box = document.createElement("div");
+  box.className = "inplace no-math";
+  box.innerHTML = `<div class="inplace-where muted small">${esc(a.path || a.file)}:${a.start}–${a.end}</div>
+    <textarea spellcheck="false"></textarea>
+    <div class="inplace-actions"><button class="primary" data-ip="save">Save</button><button data-ip="cancel">Cancel</button>
+      <button data-ip="typos" title="Save, then ask the agent for typo fixes only; you accept or reject them in the sidebar">Check typos</button>
+      <span class="muted small">Cmd/Ctrl-S saves · Esc cancels</span></div>`;
+  el.before(box);
+  el.style.display = "none";
+  const ta = box.querySelector("textarea");
+  ta.value = text;
+  S.inplace = { id, anchor: a, original, box, el, dirty: !!preset?.dirty };
+  ta.addEventListener("input", () => { S.inplace.dirty = ta.value !== S.inplace.original; growTextarea(ta); });
+  ta.addEventListener("keydown", (ev) => {
+    if (ev.key === "s" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); saveInplace(); }
+    else if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); closeInplace(); }
+  });
+  box.addEventListener("click", (ev) => {
+    const b = ev.target.closest("[data-ip]");
+    if (!b) return;
+    if (b.dataset.ip === "save") saveInplace();
+    else if (b.dataset.ip === "cancel") closeInplace();
+    else checkTypos();
+  });
+  growTextarea(ta);
+  if (!preset || preset.focused) ta.focus({ preventScroll: true });
+  if (preset?.caret) ta.setSelectionRange(...preset.caret);
+  if (!preset) box.scrollIntoView({ block: "nearest" });
+}
+
+function closeInplace(force = false) {
+  const ip = S.inplace;
+  if (!ip) return true;
+  if (!force && ip.dirty && !confirm("Discard your unsaved changes to this passage?")) return false;
+  ip.box.remove();
+  ip.el.style.display = "";
+  S.inplace = null;
+  return true;
+}
+
+async function saveInplace() {
+  const ip = S.inplace;
+  if (!ip) return false;
+  const a = ip.anchor;
+  const text = ip.box.querySelector("textarea").value;
+  if (!ip.dirty) { closeInplace(true); return true; }
+  const r = await api("/api/edit", { file: a.file, start: a.start, end: a.end, original: ip.original, text, anchor: a });
+  if (!r.ok) { toast(r.error || "Could not save.", 6000); return false; }
+  S.inplace = null;
+  ip.box.remove();
+  await loadDoc(true);
+  toast("Saved to " + a.file + ".");
+  return true;
+}
+
+// The block that now starts where an edited passage started (its hash changed with its text).
+function blockAt(file, start) {
+  for (const [id, { block: b }] of S.blocks) if (b.anchor && b.anchor.file === file && b.anchor.start === start && b.kind !== "section") return id;
+  return null;
+}
+
+async function checkTypos() {
+  const a = S.inplace.anchor;
+  if (!(await saveInplace())) return;
+  const id = blockAt(a.file, a.start);
+  if (!id) return toast("Saved, but could not find the passage again; use + to ask for a typo check.", 6000);
+  await openPanel(id);
+  $("#compose-text").value = TYPO_REQUEST;
+  send("suggest");
+}
+
+function snapshotInplace() {
+  const ip = S.inplace;
+  if (!ip) return null;
+  const ta = ip.box.querySelector("textarea");
+  return { anchor: ip.anchor, original: ip.original, dirty: ip.dirty, text: ta.value,
+           focused: document.activeElement === ta, caret: [ta.selectionStart, ta.selectionEnd] };
+}
+
+// After the document is re-rendered, put an open editor back (with its unsaved text). If its
+// passage changed on disk meanwhile, show the unsaved text so it is not lost.
+function restoreInplace(ip) {
+  const id = findBlockByAnchor(ip.anchor);
+  if (id) return startInplace(id, ip);
+  if (ip.dirty) {
+    showModal("Your unsaved edit", `<p>This passage changed on disk while you were editing it, so galley could not reopen your edit. Here is your text; copy what you need, then click the passage to edit it again.</p><textarea class="inplace-rescue" spellcheck="false"></textarea>`);
+    const ta = $("#modal-body .inplace-rescue");
+    ta.value = ip.text;
+    growTextarea(ta);
+  }
+}
+
 // ---------------------------------------------------------------- source editing
 
 function startEdit() {
@@ -803,6 +1003,7 @@ async function saveEdit() {
   if (!r.ok) return toast(r.error || "Could not save.", 5000);
   S.editing = null;
   $("#panel-edit").hidden = true;
+  $("#watch-banner").hidden = true;
   if (!r.changed) return toast("No change.");
   // Re-render now; the file watcher would also notice.
   const hashBefore = S.currentAnchor.hash;
@@ -1139,7 +1340,10 @@ function wire() {
         blk.classList.remove("flash"); void blk.offsetWidth; blk.classList.add("flash");
         history.pushState(null, "", "#" + target.id);
       }
+      return;
     }
+    const editId = inplaceTarget(ev);
+    if (editId) startInplace(editId);
   });
 
   document.addEventListener("mouseup", (ev) => {
@@ -1196,6 +1400,8 @@ function wire() {
       matchAnnotations();
       return renderHistory();
     }
+    const st = ev.target.closest("[data-stop]");
+    if (st) return stopJob(st.dataset.stop);
     const a = ev.target.closest("[data-accept]");
     if (a) return decide(a.dataset.accept, true);
     const r = ev.target.closest("[data-reject]");
@@ -1212,6 +1418,7 @@ function wire() {
     ev.target.textContent = S.proofsHidden ? "Show proofs" : "Hide proofs";
   };
   $("#btn-wrapup").onclick = wrapUpCurrent;
+  $("#btn-undo").onclick = undo;
 
   // "More" menu
   const menu = $("#menu");

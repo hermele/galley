@@ -259,3 +259,11 @@ table.latex-table td.rb-heavy { border-bottom: 2px solid var(--fg, currentColor)
 .diagram-error { text-align: left; font-family: var(--sans); font-size: 12px; color: var(--muted); }
 .diagram-error pre { white-space: pre-wrap; max-width: 60em; }
 @media (prefers-color-scheme: dark) { .diagram img { filter: invert(0.92) hue-rotate(180deg); } }
+
+/* In-place LaTeX editor (click a paragraph) */
+.blk.para > .content { cursor: text; }
+.inplace { margin: .5em -14px; padding: 8px 14px 10px; border: 1px solid var(--accent); border-radius: 8px; background: var(--panel); }
+.inplace-where { font-family: var(--mono); margin-bottom: 4px; }
+.inplace textarea, .inplace-rescue { display: block; box-sizing: border-box; width: 100%; min-height: 120px; font-family: var(--mono); font-size: 13.5px; line-height: 1.5; padding: 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); resize: vertical; overflow: hidden; }
+.inplace-rescue { overflow: auto; }
+.inplace-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 8px; }

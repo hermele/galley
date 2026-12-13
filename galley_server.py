@@ -35,6 +35,7 @@ import subprocess
 import sys
 import hmac
 import secrets
+import signal
 import threading
 import time
 import traceback
@@ -52,6 +53,7 @@ import diagrams  # noqa: E402
 import figures  # noqa: E402
 
 VERSION = "1.0.1"
+UNDO_DEPTH = 50  # how many changes Undo remembers per run
 SOURCE_URL = "https://github.com/hermele/galley"
 MAX_BODY = 20 * 1024 * 1024  # largest request body accepted (bytes)
 FOLDER = "galley"  # per-document folder, next to the main .tex file
@@ -1014,11 +1016,19 @@ class Jobs:
                 command = command[:2] + spec["model_args"] + command[2:]
             cmd = [a.replace("{cwd}", app.doc.agent_cwd).replace("{outfile}", outfile)
                    .replace("{model}", st["model"]).replace("{effort}", st["effort"]) for a in command]
+            # Own process group, so Stop can end the agent and anything it started.
             proc = subprocess.Popen(cmd, cwd=app.doc.agent_cwd, stdin=subprocess.PIPE,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                    start_new_session=True)
             job["proc"] = proc
-            proc.stdin.write(job["prompt"])
-            proc.stdin.close()
+            if job.get("stopping"):
+                self._kill(proc)
+            try:
+                proc.stdin.write(job["prompt"])
+                proc.stdin.close()
+            except (BrokenPipeError, OSError):
+                if not job.get("stopping"):
+                    raise
             chunks = []
             timer = threading.Timer(app.cfg.get("timeout_seconds", 1800), proc.kill)
             timer.start()
@@ -1028,6 +1038,13 @@ class Jobs:
             proc.wait()
             timer.cancel()
             stdout = "".join(chunks)
+            if job.get("stopping"):
+                job["status"] = "stopped"
+                if job["kind"] == "ask":
+                    app.record.append("### %s · %s · %s · %s · stopped\n\n%s stopped the agent before it answered.\n\n%s" % (
+                        now().strftime("%H:%M"), job["mode"], anchor_desc(job["anchor"]), job["agent_label"],
+                        app.person, said(app.person, job["question"] or "(default request)")))
+                return
             if proc.returncode != 0:
                 raise RuntimeError(agent_error(spec.get("label") or job["agent"], proc.returncode, stdout))
             if spec.get("result") == "outfile":
@@ -1050,6 +1067,38 @@ class Jobs:
                 app.record.append("### %s \u00b7 %s \u00b7 %s \u00b7 %s \u00b7 failed\n\nError: %s" % (
                     now().strftime("%H:%M"), job["mode"], anchor_desc(job["anchor"]), job["agent_label"],
                     excerpt(str(exc), 300)))
+
+    @staticmethod
+    def _kill(proc):
+        """End an agent's whole process group: TERM first, KILL if it is still there after 3 s."""
+        def signal_group(sig):
+            try:
+                os.killpg(os.getpgid(proc.pid), sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        signal_group(signal.SIGTERM)
+        threading.Timer(3, lambda: proc.poll() is None and signal_group(signal.SIGKILL)).start()
+
+    def stop(self, jid: str) -> dict:
+        with self.lock:
+            job = self.jobs.get(jid)
+            if not job:
+                return {"ok": False, "error": "no such job"}
+            if job["status"] != "running":
+                return {"ok": True, "status": job["status"]}
+            job["stopping"] = True
+            proc = job.get("proc")
+        if proc is not None:
+            self._kill(proc)
+        return {"ok": True, "status": "stopping"}
+
+    def stop_all(self):
+        """End every running agent when galley exits: they are in their own process groups, so a
+        Ctrl-C in galley's terminal does not reach them."""
+        with self.lock:
+            ids = [j["id"] for j in self.jobs.values() if j["status"] == "running"]
+        for jid in ids:
+            self.stop(jid)
 
     def _finish(self, job: dict):
         app = self.app
@@ -1118,8 +1167,11 @@ class Jobs:
             for rel, info in prop["files"].items():
                 if sha12(read_text(os.path.join(app.doc.base, rel))) != info["before_hash"]:
                     return {"ok": False, "error": "%s changed since this edit was proposed; ask again." % rel}
+            before = {os.path.join(app.doc.base, rel): read_text(os.path.join(app.doc.base, rel)) for rel in prop["files"]}
             for rel, info in prop["files"].items():
                 write_text(os.path.join(app.doc.base, rel), info["after"])
+            app.remember("accepted edit by %s (%s)" % (job["agent_label"] if job else "the agent",
+                                                       anchor_desc(job["anchor"] if job else {})), before, jid=jid)
         state = "accepted" if accept else "rejected"
         if job and job.get("proposal"):
             job["proposal"]["state"] = state
@@ -1151,6 +1203,8 @@ class App:
         self.notes = Notes(doc.notes_path)
         self.jobs = Jobs(self)
         self.build_lock = threading.Lock()
+        self.undo_stack: list = []  # this run's file changes, newest last; see remember() and undo()
+        self.undo_lock = threading.Lock()
         self.mathjax_dir = self.find_mathjax()
         self.token = secrets.token_urlsafe(24)  # key for this run; see make_handler
         self.port = 0
@@ -1370,15 +1424,59 @@ class App:
         new_text = req["text"]
         if new_text == current:
             return {"ok": True, "changed": False}
+        before = read_text(path)
         lines[start - 1 : end] = new_text.split("\n")
         write_text(path, "\n".join(lines))
         rel = self.doc.rel(path)
+        self.remember("hand edit (%s)" % anchor_desc(req.get("anchor") or {"file": req["file"], "start": start, "end": end}),
+                      {path: before})
         diff = "".join(difflib.unified_diff((current + "\n").splitlines(keepends=True), (new_text + "\n").splitlines(keepends=True),
                                             fromfile="a/" + rel, tofile="b/" + rel, n=1))
         self.record.append("### %s \u00b7 Edited by hand \u00b7 %s\n\n%s edited the source directly (not committed).\n\n```diff\n%s```" % (
             now().strftime("%H:%M"), anchor_desc(req.get("anchor") or {"file": req["file"], "start": start, "end": end}),
             self.person, diff))
         return {"ok": True, "changed": True}
+
+    def remember(self, label: str, before: dict, jid: str = ""):
+        """Keep what a change galley just wrote replaced, so Undo can put it back."""
+        files = {path: (text, read_text(path)) for path, text in before.items()}
+        with self.undo_lock:
+            self.undo_stack.append({"label": label, "files": files, "job": jid})
+            del self.undo_stack[:-UNDO_DEPTH]
+
+    def undo_state(self) -> dict:
+        with self.undo_lock:
+            top = self.undo_stack[-1] if self.undo_stack else None
+            return {"count": len(self.undo_stack), "label": top["label"] if top else ""}
+
+    def undo(self) -> dict:
+        """Revert the most recent change made through galley, if its files are still as galley left them."""
+        with self.undo_lock:
+            if not self.undo_stack:
+                return {"ok": False, "error": "Nothing to undo."}
+            top = self.undo_stack[-1]
+            changed = [self.doc.rel(p) for p, (_, after) in top["files"].items()
+                       if not os.path.exists(p) or read_text(p) != after]
+            if changed:
+                return {"ok": False, "error": "Cannot undo the %s: %s changed since (outside galley's undo history). "
+                        "Use git to go back." % (top["label"], ", ".join(changed))}
+            self.undo_stack.pop()
+        diffs = []
+        for path, (before, after) in top["files"].items():
+            write_text(path, before)
+            rel = self.doc.rel(path)
+            diffs.append("".join(difflib.unified_diff(after.splitlines(keepends=True), before.splitlines(keepends=True),
+                                                      fromfile="a/" + rel, tofile="b/" + rel, n=1)))
+        if top["job"]:
+            job = self.jobs.jobs.get(top["job"])
+            if job and job.get("proposal"):
+                job["proposal"]["state"] = "undone"
+            self.notes.append({"id": "o-" + uuid.uuid4().hex[:8], "type": "outcome", "ref": "a-" + top["job"],
+                               "outcome": "undone", "note": "", "person": self.person,
+                               "time": now().isoformat(timespec="seconds")})
+        self.record.append("### %s \u00b7 Undo\n\n%s undid the %s (not committed).\n\n```diff\n%s```" % (
+            now().strftime("%H:%M"), self.person, top["label"], "".join(diffs)))
+        return {"ok": True, "undone": top["label"], "job": top["job"], **self.undo_state()}
 
     def marking_defined(self) -> bool:
         for rel in self.doc.files:
@@ -1409,7 +1507,7 @@ class App:
 
     def clear_marking(self, req: dict) -> dict:
         """Remove \\AGTADD wrappers in one passage or the whole document, keeping the text."""
-        total, files = 0, []
+        total, files, before = 0, [], {}
         if req.get("scope") == "document":
             targets = [(rel, None, None) for rel in self.doc.files]
         else:
@@ -1425,11 +1523,13 @@ class App:
                 lines[start - 1 : end] = seg.split("\n")
                 new = "\n".join(lines)
             if n:
+                before.setdefault(path, text)
                 write_text(path, new)
                 total += n
                 files.append(rel)
         if total:
             where = "the whole document" if req.get("scope") == "document" else anchor_desc(req.get("anchor") or req)
+            self.remember("clearing violet marking (%s)" % where, before)
             self.record.append("### %s \u00b7 Marking cleared \u00b7 %s\n\n%s removed %d \\AGTADD marking%s (text kept) in %s." % (
                 now().strftime("%H:%M"), where, self.person, total, "" if total == 1 else "s",
                 ", ".join("`%s`" % f for f in files)))
@@ -1666,6 +1766,8 @@ def make_handler(app: App):
                     return self.send_json({"items": app.notes.all()})
                 if p == "/api/source":
                     return self.send_json({"text": app.source(q["file"][0], int(q["start"][0]), int(q["end"][0]))})
+                if p == "/api/undo":
+                    return self.send_json(app.undo_state())
                 if p == "/api/jobs/running":
                     return self.send_json({"items": app.jobs.running("wrapup")})
                 if p.startswith("/api/job/"):
@@ -1713,6 +1815,10 @@ def make_handler(app: App):
                     return self.send_json(app.jobs.decide(req["job"], bool(req.get("accept")), req.get("note", "")))
                 if p == "/api/wrapup":
                     return self.send_json(app.wrapup(req))
+                if p == "/api/stop":
+                    return self.send_json(app.jobs.stop(str(req.get("job") or "")))
+                if p == "/api/undo":
+                    return self.send_json(app.undo())
                 if p == "/api/build":
                     return self.send_json(app.build(str(req.get("approve") or "")))
                 if p == "/api/edit":
@@ -1850,10 +1956,18 @@ def main():
     print("Stop with Ctrl-C.")
     if not args.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), interrupt)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\nStopped.")
+    finally:
+        app.jobs.stop_all()
 
 
 if __name__ == "__main__":
