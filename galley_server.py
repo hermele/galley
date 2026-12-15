@@ -52,7 +52,7 @@ import latex_doc  # noqa: E402
 import diagrams  # noqa: E402
 import figures  # noqa: E402
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 UNDO_DEPTH = 50  # how many changes Undo remembers per run
 SOURCE_URL = "https://github.com/hermele/galley"
 MAX_BODY = 20 * 1024 * 1024  # largest request body accepted (bytes)
@@ -1065,11 +1065,12 @@ class Jobs:
             timer.cancel()
             stdout = "".join(chunks)
             if job.get("stopping"):
-                job["status"] = "stopped"
+                # Record first, then the status: whoever sees "stopped" can rely on the record.
                 if job["kind"] == "ask":
                     app.record.append("### %s · %s · %s · %s · stopped\n\n%s stopped the agent before it answered.\n\n%s" % (
                         now().strftime("%H:%M"), job["mode"], anchor_desc(job["anchor"]), job["agent_label"],
                         app.person, said(app.person, job["question"] or "(default request)")))
+                job["status"] = "stopped"
                 return
             if proc.returncode != 0:
                 raise RuntimeError(agent_error(spec.get("label") or job["agent"], proc.returncode, stdout))
@@ -1086,17 +1087,19 @@ class Jobs:
             self._finish(job)
             job["status"] = "done"
         except Exception as exc:
-            job["status"] = "error"
             job["error"] = str(exc)
             traceback.print_exc()
-            if job["kind"] == "instructions":
-                app.record.append("### %s \u00b7 Instructions %s failed \u00b7 %s\n\nAfter %s. Error: %s" % (
-                    now().strftime("%H:%M"), "revision" if (job.get("req") or {}).get("revise") else "draft",
-                    job["agent_label"], elapsed(job["started"]), excerpt(str(exc), 300)))
-            if job["kind"] == "ask":
-                app.record.append("### %s \u00b7 %s \u00b7 %s \u00b7 %s \u00b7 failed\n\nError: %s" % (
-                    now().strftime("%H:%M"), job["mode"], anchor_desc(job["anchor"]), job["agent_label"],
-                    excerpt(str(exc), 300)))
+            try:
+                if job["kind"] == "instructions":
+                    app.record.append("### %s \u00b7 Instructions %s failed \u00b7 %s\n\nAfter %s. Error: %s" % (
+                        now().strftime("%H:%M"), "revision" if (job.get("req") or {}).get("revise") else "draft",
+                        job["agent_label"], elapsed(job["started"]), excerpt(str(exc), 300)))
+                if job["kind"] == "ask":
+                    app.record.append("### %s \u00b7 %s \u00b7 %s \u00b7 %s \u00b7 failed\n\nError: %s" % (
+                        now().strftime("%H:%M"), job["mode"], anchor_desc(job["anchor"]), job["agent_label"],
+                        excerpt(str(exc), 300)))
+            finally:
+                job["status"] = "error"  # after the record, as for "stopped"
 
     @staticmethod
     def _kill(proc):

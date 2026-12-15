@@ -1,6 +1,6 @@
 # galley
 
-galley by Michael Hermele. Version 1.0.2.
+galley by Michael Hermele. Version 1.0.3.
 
 galley lets you read a LaTeX document in your web browser and work on it with an AI agent (Codex or Claude Code) at your side. You can:
 
