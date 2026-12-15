@@ -958,6 +958,10 @@ class Renderer:
                 # math env appearing in text mode: hand to MathJax as display
                 end = find_env_end(s, k, env)
                 return self.render_display(None, "\\begin{%s}%s\\end{%s}" % (env, s[k:end], env)), end + len("\\end{%s}" % env)
+            if env == "minipage":  # \begin{minipage}[pos][height][inner]{width}: width not shown
+                for _ in range(3):
+                    _, k = read_optional(s, k)
+                _, k = read_arg(s, k)
             # unknown text env: render contents
             return '<div class="env env-%s">' % html.escape(env), k
         if base == "end":
@@ -1141,9 +1145,21 @@ class Renderer:
             # LaTeX prints the date of the run; so does galley.
             d = dt.date.today()
             return "%s %d, %d" % (d.strftime("%B"), d.day, d.year), j
-        if base == "fbox":
-            arg, k = read_arg(s, j)
+        if base in ("fbox", "framebox"):
+            k = j
+            if base == "framebox":  # \framebox[width][pos]{text}: width and position not shown
+                for _ in range(2):
+                    _, k = read_optional(s, k)
+            arg, k = read_arg(s, k)
             return '<span class="fbox">%s</span>' % self.render(arg), k
+        if base == "parbox":
+            # \parbox[pos][height][inner]{width}{text}: a box of text; the width (often a \dimexpr) is not shown
+            k = j
+            for _ in range(3):
+                _, k = read_optional(s, k)
+            _, k = read_arg(s, k)
+            arg, k = read_arg(s, k)
+            return '<span class="parbox">%s</span>' % self.render(arg), k
         if base == "acknowledgments":  # REVTeX: \acknowledgments starts the acknowledgments
             return '<strong>Acknowledgments.</strong> ', j
         if base in ("hspace", "vspace", "setlength", "addtolength"):

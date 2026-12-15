@@ -52,7 +52,7 @@ import latex_doc  # noqa: E402
 import diagrams  # noqa: E402
 import figures  # noqa: E402
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 UNDO_DEPTH = 50  # how many changes Undo remembers per run
 SOURCE_URL = "https://github.com/hermele/galley"
 MAX_BODY = 20 * 1024 * 1024  # largest request body accepted (bytes)
@@ -66,18 +66,26 @@ DEFAULT_AGENTS = {
         "command": ["codex", "exec", "--skip-git-repo-check", "--cd", "{cwd}", "--sandbox", "read-only", "-m", "{model}",
                     "-c", "model_reasoning_effort=\"{effort}\"", "--output-last-message", "{outfile}", "-"],
         "result": "outfile",
-        "model": "",
-        "model_from": "~/.codex/config.toml",
+        "model": "gpt-6.3-astra",
         "efforts": ["low", "medium", "high"],
         "default_effort": "medium",
+        # Fast: Codex's fast service tier (needs a ChatGPT sign-in and a model that offers it).
+        "fast_args": ["-c", "service_tier=\"fast\""],
     },
     "claude": {
         "label": "Claude Code",
         "command": ["claude", "-p", "--allowedTools", "Read,Grep,Glob", "--output-format", "text"],
         "model_args": ["--model", "{model}"],
         "result": "stdout",
-        "model": "",
-        "efforts": [],
+        "model": "claude-opus-5-5",
+        "efforts": ["low", "medium", "high", "xhigh", "max"],
+        "default_effort": "medium",
+        "effort_args": ["--effort", "{effort}"],
+        # No Fast option for Claude Code: always standard speed, even if fast mode
+        # is saved in Claude Code's own settings.
+        "standard_args": ["--settings", "{\"fastMode\": false}"],
+        # This variable would override --effort.
+        "unset_env": ["CLAUDE_CODE_EFFORT_LEVEL"],
     },
 }
 
@@ -97,6 +105,15 @@ AGTADD_PREAMBLE = r"""% Added by galley: agent-written text is wrapped in \AGTAD
 
 def now() -> dt.datetime:
     return dt.datetime.now().astimezone()
+
+
+def elapsed(started_iso: str) -> str:
+    """How long since an ISO time, for records: "40 s", "3 min"."""
+    try:
+        secs = int((now() - dt.datetime.fromisoformat(started_iso)).total_seconds())
+    except ValueError:
+        return "an unknown time"
+    return "%d s" % secs if secs < 90 else "%d min" % round(secs / 60)
 
 
 def sha12(text: str) -> str:
@@ -181,7 +198,7 @@ AGENT_ERROR_HINTS = [
     (r"not logged in|log ?in|unauthori[sz]ed|authenticat|api key|401",
      "The agent may need you to sign in again: run it once in a terminal (\"codex\" or \"claude\")."),
     (r"model .*(not found|not exist|unknown|unsupported)|unknown model|invalid model",
-     "Check the model name in ~/.codex/config.toml or in galley's config (agents.<name>.model)."),
+     "Update the agent (GPT-6.3 Astra needs Codex CLI 0.177.1 or later), or set another model in galley's config (agents.<name>.model)."),
 ]
 
 
@@ -408,7 +425,7 @@ class Document:
             "mark_agent_text": False,
             "agent_cwd": ".",
             "build": list(DEFAULT_BUILD),
-            "instructions_skipped": False,
+            "instructions_dont_ask": False,  # "Don't ask again" (before 1.0.2, "Not now" set instructions_skipped)
         }
         for k, v in defaults.items():
             if k not in s:
@@ -771,8 +788,10 @@ INSTRUCTIONS_PROMPT = """Draft the file {path}: instructions that galley will in
 an AI agent receives about the LaTeX document {main} (in {doc_dir}). Agents use it to understand the
 document and work on it well.
 
-Look at the document (its main file and the files it inputs), its folder, and nearby README, AGENTS.md
-or CLAUDE.md files, and anything they point to that helps. Do not modify any files. Then write concise
+Look at the document (its main file and the files it inputs), its folder, and README, AGENTS.md or
+CLAUDE.md files in that folder or the folders above it. Do not follow their pointers to other documents
+or explore the rest of the repository: name such sources under "Related sources" instead, and ask about
+them if it matters. Aim to finish within a few minutes. Do not modify any files. Then write concise
 Markdown (usually under 60 lines) with these sections, after the questions described below:
 
 ## What this document is
@@ -965,27 +984,28 @@ class Jobs:
 
     def running(self, kind: str) -> list:
         with self.lock:
-            return [{"id": j["id"], "kind": j["kind"], "record": j.get("record", "")}
+            return [{"id": j["id"], "kind": j["kind"], "record": j.get("record", ""), "started": j["started"],
+                     "agent_label": j["agent_label"], "revise": bool((j.get("req") or {}).get("revise"))}
                     for j in self.jobs.values() if j["kind"] == kind and j["status"] == "running"]
 
-    def settings_for(self, agent: str, effort: str | None) -> dict:
+    def settings_for(self, agent: str, effort: str | None, fast=False) -> dict:
         spec = self.app.cfg["agents"].get(agent) or {}
         efforts = spec.get("efforts") or []
         if efforts:
             effort = effort if effort in efforts else spec.get("default_effort", efforts[0])
         else:
             effort = ""
-        return {"model": spec.get("model", ""), "effort": effort}
+        return {"model": spec.get("model", ""), "effort": effort, "fast": bool(fast) and bool(spec.get("fast_args"))}
 
     def label(self, agent: str, st: dict) -> str:
         spec = self.app.cfg["agents"].get(agent) or {}
-        bits = [x for x in (st.get("model"), st.get("effort")) if x]
+        bits = [x for x in (st.get("model"), st.get("effort"), "fast" if st.get("fast") else "") if x]
         return "%s (%s)" % (spec.get("label", agent), ", ".join(bits)) if bits else spec.get("label", agent)
 
     def start(self, kind: str, req: dict, prompt: str) -> str:
         jid = uuid.uuid4().hex[:10]
         agent = req.get("agent") or self.app.cfg["default_agent"]
-        st = self.settings_for(agent, req.get("effort"))
+        st = self.settings_for(agent, req.get("effort"), req.get("fast"))
         job = {"id": jid, "kind": kind, "mode": req.get("mode"), "agent": agent, "settings": st,
                "agent_label": self.label(agent, st), "status": "running", "progress": "", "answer": "",
                "error": "", "started": now().isoformat(timespec="seconds"), "anchor": req.get("anchor"),
@@ -1012,14 +1032,20 @@ class Jobs:
                 raise RuntimeError("no model set for %s: add one to %s" % (spec.get("label"), user_config_path()))
             outfile = os.path.join(app.doc.folder, "state", "out-%s.txt" % jid)
             command = list(spec["command"])
-            if st["model"] and spec.get("model_args"):
-                command = command[:2] + spec["model_args"] + command[2:]
+            extra = list(spec.get("model_args") or []) if st["model"] else []
+            if st["effort"]:
+                extra += spec.get("effort_args") or []
+            extra += (spec.get("fast_args") if st.get("fast") else spec.get("standard_args")) or []
+            command = command[:2] + extra + command[2:]
             cmd = [a.replace("{cwd}", app.doc.agent_cwd).replace("{outfile}", outfile)
                    .replace("{model}", st["model"]).replace("{effort}", st["effort"]) for a in command]
+            env = None
+            if spec.get("unset_env"):
+                env = {k: v for k, v in os.environ.items() if k not in spec["unset_env"]}
             # Own process group, so Stop can end the agent and anything it started.
             proc = subprocess.Popen(cmd, cwd=app.doc.agent_cwd, stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                    start_new_session=True)
+                                    start_new_session=True, env=env)
             job["proc"] = proc
             if job.get("stopping"):
                 self._kill(proc)
@@ -1063,6 +1089,10 @@ class Jobs:
             job["status"] = "error"
             job["error"] = str(exc)
             traceback.print_exc()
+            if job["kind"] == "instructions":
+                app.record.append("### %s \u00b7 Instructions %s failed \u00b7 %s\n\nAfter %s. Error: %s" % (
+                    now().strftime("%H:%M"), "revision" if (job.get("req") or {}).get("revise") else "draft",
+                    job["agent_label"], elapsed(job["started"]), excerpt(str(exc), 300)))
             if job["kind"] == "ask":
                 app.record.append("### %s \u00b7 %s \u00b7 %s \u00b7 %s \u00b7 failed\n\nError: %s" % (
                     now().strftime("%H:%M"), job["mode"], anchor_desc(job["anchor"]), job["agent_label"],
@@ -1111,13 +1141,14 @@ class Jobs:
         if job["kind"] == "instructions":
             # Written straight to the file, so a draft is never lost with the browser page.
             job["answer"] = normalize_instructions(job["answer"], app.person)
-            app.save_instructions(job["answer"], by="%s by %s" % ("revised" if req.get("revise") else "drafted", label))
+            app.save_instructions(job["answer"], by="%s by %s in %s" % ("revised" if req.get("revise") else "drafted",
+                                                                        label, elapsed(job["started"])))
             return
         anchor = job["anchor"] or {}
         commit = git(["rev-parse", "--short", "HEAD"], app.doc.dir).strip() if app.doc.repo else ""
         entry = {"id": "a-" + job["id"], "type": job["mode"], "time": now().isoformat(timespec="seconds"),
                  "person": app.person, "agent": label, "model": job["settings"]["model"],
-                 "effort": job["settings"]["effort"], "anchor": anchor, "commit": commit,
+                 "effort": job["settings"]["effort"], "fast": job["settings"].get("fast", False), "anchor": anchor, "commit": commit,
                  "question": job["question"], "selection": job["selection"], "thread": req.get("thread")}
         head = "### %s \u00b7 %s \u00b7 %s \u00b7 %s" % (
             now().strftime("%H:%M"), {"explain": "Question", "suggest": "Edit request"}.get(job["mode"], job["mode"]),
@@ -1203,6 +1234,7 @@ class App:
         self.notes = Notes(doc.notes_path)
         self.jobs = Jobs(self)
         self.build_lock = threading.Lock()
+        self.instructions_snoozed = False  # "Not now" on the instructions banner, for this run
         self.undo_stack: list = []  # this run's file changes, newest last; see remember() and undo()
         self.undo_lock = threading.Lock()
         self.mathjax_dir = self.find_mathjax()
@@ -1247,7 +1279,8 @@ class App:
         d["about"] = {"version": VERSION, "source": SOURCE_URL}
         d["agents"] = {k: v.get("label", k) for k, v in self.cfg["agents"].items()}
         d["agent_settings"] = {k: {"model": v.get("model", ""), "efforts": v.get("efforts") or [],
-                                   "default_effort": v.get("default_effort", ""), "available": v.get("available", True)}
+                                   "default_effort": v.get("default_effort", ""), "fast": bool(v.get("fast_args")),
+                                   "available": v.get("available", True)}
                                for k, v in self.cfg["agents"].items()}
         d["default_agent"] = self.cfg["default_agent"]
         d["person"] = self.person
@@ -1256,6 +1289,7 @@ class App:
         d["has_pdf"] = bool(self.doc.build_file(".pdf"))
         d["settings"] = self.doc.settings
         d["instructions_exist"] = os.path.exists(self.doc.instructions_path)
+        d["instructions_snoozed"] = self.instructions_snoozed
         d["marking_defined"] = self.marking_defined()
         d["fingerprint"] = self.doc.fingerprint()
         d["version"] = VERSION
@@ -1372,7 +1406,7 @@ class App:
         log = read_text(path)
         details = self.full_texts(re.findall(r"annotation `(a-[0-9a-f]+)`", log))
         prompt = WRAPUP_PROMPT.format(person=self.person, log=log, details=details or "(none)")
-        jid = self.jobs.start("wrapup", {"agent": req.get("agent"), "effort": req.get("effort"), "mode": "wrapup",
+        jid = self.jobs.start("wrapup", {"agent": req.get("agent"), "effort": req.get("effort"), "fast": req.get("fast"), "mode": "wrapup",
                                          "anchor": {}, "record_path": path}, prompt)
         return {"job": jid, "record": self.doc.rel(path)}
 
@@ -1387,13 +1421,20 @@ class App:
         else:
             prompt = INSTRUCTIONS_PROMPT.format(path=path, main=self.doc.main, doc_dir=self.doc.dir,
                                                 person=self.person, note=note)
-        return {"job": self.jobs.start("instructions", {"agent": req.get("agent"), "effort": req.get("effort"),
-                                                        "mode": "instructions", "anchor": {},
-                                                        "revise": bool(text.strip())}, prompt)}
+        jid = self.jobs.start("instructions", {"agent": req.get("agent"), "effort": req.get("effort"),
+                                               "fast": req.get("fast"), "mode": "instructions", "anchor": {},
+                                               "revise": bool(text.strip())}, prompt)
+        self.record.append("### %s \u00b7 Instructions %s started \u00b7 %s\n\n%s asked the agent to %s `%s`." % (
+            now().strftime("%H:%M"), "revision" if text.strip() else "draft", self.jobs.jobs[jid]["agent_label"],
+            self.person, "revise" if text.strip() else "draft", self.doc.rel(self.doc.instructions_path)))
+        return {"job": jid}
 
-    def save_instructions(self, text: str, skipped: bool = False, by: str = "") -> dict:
-        if skipped:
-            self.doc.settings["instructions_skipped"] = True
+    def save_instructions(self, text: str, skipped: bool = False, by: str = "", snooze: bool = False) -> dict:
+        if snooze:  # "Not now": hide the banner until galley is restarted
+            self.instructions_snoozed = True
+            return {"ok": True}
+        if skipped:  # "Don't ask again", for this document
+            self.doc.settings["instructions_dont_ask"] = True
             self.doc.save_settings()
             return {"ok": True}
         new = not os.path.exists(self.doc.instructions_path)
@@ -1769,7 +1810,7 @@ def make_handler(app: App):
                 if p == "/api/undo":
                     return self.send_json(app.undo_state())
                 if p == "/api/jobs/running":
-                    return self.send_json({"items": app.jobs.running("wrapup")})
+                    return self.send_json({"items": app.jobs.running("wrapup") + app.jobs.running("instructions")})
                 if p.startswith("/api/job/"):
                     j = app.jobs.get(p.rsplit("/", 1)[1])
                     return self.send_json(j or {"error": "no such job"}, 200 if j else 404)
@@ -1834,7 +1875,8 @@ def make_handler(app: App):
                 if p == "/api/marking/clear":
                     return self.send_json(app.clear_marking(req))
                 if p == "/api/instructions":
-                    return self.send_json(app.save_instructions(req.get("text", ""), bool(req.get("skip"))))
+                    return self.send_json(app.save_instructions(req.get("text", ""), bool(req.get("skip")),
+                                                                snooze=bool(req.get("snooze"))))
                 if p == "/api/diagrams":
                     return self.send_json(app.diagrams.status(list(req.get("hashes") or [])))
                 if p == "/api/instructions/draft":

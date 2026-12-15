@@ -186,7 +186,7 @@ function renderBlock(b) {
   if (b.kind === "env") {
     const isProof = b.env === "proof";
     const head = isProof
-      ? `<span class="caret">&#9662;</span>${b.title_html ? `Proof of ${b.title_html}` : "Proof"}.`
+      ? `<span class="caret">&#9662;</span>${b.title_html || "Proof"}.`
       : `${esc(b.display)}${b.number ? " " + esc(b.number) : ""}${b.title_html ? ` <span class="title">(${b.title_html})</span>` : ""}.`;
     const collapsed = isProof && S.proofsHidden ? " collapsed" : "";
     return `<div class="env kind-${isProof ? "proof" : esc(b.env)} style-${esc(b.style || "plain")}${collapsed}" id="${b.id}" data-blk="${b.id}"${colorStyle(b)}>${lblSpans(b)}
@@ -363,11 +363,55 @@ function findBlockByAnchor(a) {
 }
 
 function setupBanner(doc) {
-  if (doc.instructions_exist || doc.settings.instructions_skipped) return "";
+  if (doc.instructions_exist || doc.settings.instructions_dont_ask) return "";
+  if (S.draft) {
+    return `<div class="setup-banner"><div><span class="spinner"></span>${esc(S.draft.agent)} is ${S.draft.revise ? "revising" : "drafting"}
+      the instructions for agents (started <span class="draft-elapsed">${ago(S.draft.started)}</span>). They will be saved to
+      <code>galley/instructions.md</code>; you can keep reading, or close this window and come back.</div></div>`;
+  }
+  if (doc.instructions_snoozed) return "";
   return `<div class="setup-banner"><div><strong>Set up instructions for agents.</strong> A short <code>galley/instructions.md</code>
     tells agents what this document is, its conventions and related sources, and is included in every request.</div>
     <div class="actions"><button class="primary" data-instr="draft">Draft with agent</button>
-    <button data-instr="write">Write my own</button><button data-instr="skip">Not now</button></div></div>`;
+    <button data-instr="write">Write my own</button><button data-instr="snooze" title="Hide this until galley is restarted">Not now</button>
+    <button data-instr="never" title="Never show this for this document (Instructions for agents stays in the More menu)">Don't ask again</button></div></div>`;
+}
+
+function ago(iso) {
+  const min = Math.round((Date.now() - Date.parse(iso)) / 60000);
+  return min < 1 ? "less than a minute ago" : `${min} min ago`;
+}
+
+function refreshBanner() {
+  const old = $("#doc .setup-banner");
+  const html = S.doc ? setupBanner(S.doc) : "";
+  if (old) { if (html) old.outerHTML = html; else old.remove(); }
+  else if (html) $("#doc .page")?.insertAdjacentHTML("afterbegin", html);
+}
+
+// Follow a running draft of the instructions (also one started before this window was opened).
+async function trackDraft(job, info) {
+  if (S.draft && S.draft.id === job) return S.draft.done;
+  S.draft = { id: job, agent: info.agent_label || "The agent", started: info.started || new Date().toISOString(), revise: !!info.revise };
+  refreshBanner();
+  S.draft.done = (async () => {
+    let j;
+    for (;;) {
+      await new Promise((res) => setTimeout(res, 2500));
+      j = await api(`/api/job/${job}`);
+      if (j.status === "running" || (!j.status && !j.error)) {
+        document.querySelectorAll(".draft-elapsed").forEach((e) => (e.textContent = ago(S.draft.started)));
+        continue;
+      }
+      break;
+    }
+    S.draft = null;
+    refreshBanner();
+    if (j.status === "done") return j;
+    notice(`Drafting the instructions failed: ${(j.error || "galley lost track of the job").slice(0, 400)}`, { kind: "error" });
+    return false;
+  })();
+  return S.draft.done;
 }
 
 // ---------------------------------------------------------------- agents and settings
@@ -390,6 +434,7 @@ function updateEffort() {
   const st = S.doc?.agent_settings?.[agent];
   const wrap = $("#effort-wrap");
   const sel = $("#effort-select");
+  $("#fast-wrap").hidden = !st || !st.fast;
   if (!st || !st.efforts.length) { wrap.hidden = true; return; }
   wrap.hidden = false;
   if (sel.dataset.agent !== agent) {
@@ -402,7 +447,8 @@ function updateEffort() {
 }
 
 function currentEffort() { return $("#effort-wrap").hidden ? "" : $("#effort-select").value; }
-function agentChoice() { return { agent: $("#agent-select").value, effort: currentEffort() }; }
+function currentFast() { return !$("#fast-wrap").hidden && $("#fast-check").checked; }
+function agentChoice() { return { agent: $("#agent-select").value, effort: currentEffort(), fast: currentFast() }; }
 
 function updateMenuState() {
   const s = S.doc?.settings || {};
@@ -776,8 +822,8 @@ async function send(mode) {
   const key = anchorKey(S.currentAnchor);
   const thread = S.threads.get(key) || [];
   const history = thread.filter((m) => m.status === "done").map((m) => ({ question: m.question, answer: m.answer }));
-  const { agent, effort } = agentChoice();
-  const r = await api("/api/ask", { anchor: S.currentAnchor, mode, question: text, selection: S.selection, agent, effort, history, thread: key });
+  const { agent, effort, fast } = agentChoice();
+  const r = await api("/api/ask", { anchor: S.currentAnchor, mode, question: text, selection: S.selection, agent, effort, fast, history, thread: key });
   if (r.error) return toast(r.error, 5000);
   thread.push({ job: r.job, mode, question: text, selection: S.selection, agent, status: "running", progress: "" });
   S.threads.set(key, thread);
@@ -1088,7 +1134,10 @@ async function wrapUpAll(names) {
 // After a reload, pick up wrap-ups that are still running.
 async function resumeWrapups() {
   const r = await api("/api/jobs/running");
-  for (const j of r.items || []) trackWrapup(j.id, j.record);
+  for (const j of r.items || []) {
+    if (j.kind === "instructions") finishDraft(j.id, j);
+    else trackWrapup(j.id, j.record);
+  }
 }
 
 function notesSection() {
@@ -1209,11 +1258,24 @@ async function draftInstructions(text) {
   const btns = document.querySelectorAll(".modal-actions button");
   btns.forEach((b) => (b.disabled = true));
   const { agent } = agentChoice();
-  status.innerHTML = `<span class="spinner"></span>${esc(S.doc.agents[agent] || agent)} is ${text ? "revising" : "reading the document and drafting"} the instructions. This can take a few minutes; you can close this window and come back.`;
   const before = $("#instr-text") ? $("#instr-text").value : null;
-  const j = await runInBackground("/api/instructions/draft", { ...agentChoice(), text }, "", "");
+  const r0 = await api("/api/instructions/draft", { ...agentChoice(), text });
+  if (r0.error || !r0.job) {
+    btns.forEach((b) => (b.disabled = false));
+    status.textContent = "Could not start the agent: " + (r0.error || "no job");
+    return;
+  }
+  status.innerHTML = `<span class="spinner"></span>${esc(S.doc.agents[agent] || agent)} is ${text ? "revising" : "reading the document and drafting"} the instructions (started <span class="draft-elapsed">less than a minute ago</span>). This can take a few minutes; you can close this dialog, or the whole window, and come back.`;
+  const j = await finishDraft(r0.job, { agent_label: S.doc.agents[agent] || agent, revise: !!text }, before);
   btns.forEach((b) => (b.disabled = false));
-  if (!j) { if (status.isConnected) status.textContent = "The draft failed; see the message at the bottom of the window."; return; }
+  if (!j && status.isConnected) status.textContent = "The draft failed; see the message at the bottom of the window.";
+}
+
+// Wait for a draft and show its result, in the dialog if it is still open, otherwise as a message.
+async function finishDraft(job, info, before = null) {
+  const j = await trackDraft(job, info);
+  if (!j) return false;
+  const status = $("#instr-status");
   // The server has already written the agent's text to galley/instructions.md.
   const r = await api("/api/instructions");
   const ta = $("#instr-text");
@@ -1228,6 +1290,7 @@ async function draftInstructions(text) {
     toast(`The agent's instructions are saved in ${r.path} (More → Instructions for agents).`, 6000);
   }
   loadDoc(true);
+  return j;
 }
 
 // ---------------------------------------------------------------- violet marking
@@ -1303,7 +1366,8 @@ function wire() {
     const instr = ev.target.closest("[data-instr]");
     if (instr) {
       const what = instr.dataset.instr;
-      if (what === "skip") return api("/api/instructions", { skip: true }).then(() => loadDoc(true));
+      if (what === "snooze") return api("/api/instructions", { snooze: true }).then(() => loadDoc(true));
+      if (what === "never") return api("/api/instructions", { skip: true }).then(() => loadDoc(true));
       return openInstructions(what === "draft");
     }
     const diagram = ev.target.closest(".diagram");
@@ -1511,6 +1575,7 @@ function showAbout() {
   const a = (S.doc && S.doc.about) || {};
   showModal("About galley", `<p><strong>galley ${esc(a.version || "")}</strong></p>
     <p>galley by Michael Hermele</p>
+    <p>With contributions from Agnès Beaudry</p>
     <p>Copyright (C) 2026 The Regents of the University of Colorado</p>
     <p>galley is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License,
     version 3 or (at your option) any later version, with an additional term under section 7(b): modified versions must keep the

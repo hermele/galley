@@ -1,6 +1,6 @@
 # galley
 
-galley by Michael Hermele. Version 1.0.1.
+galley by Michael Hermele. Version 1.0.2.
 
 galley lets you read a LaTeX document in your web browser and work on it with an AI agent (Codex or Claude Code) at your side. You can:
 
@@ -15,7 +15,7 @@ galley runs entirely on your own computer. The agents run read-only, so files ch
 
 You are encouraged to modify and distribute your own custom version(s) of galley for a range of tasks as you see fit, following the applicable terms (see below as well as `LICENSE` and `NOTICE`, including the attribution term).
 
-galley was written by Claude, Anthropic's AI model (working in Claude Cowork), under the direction of Michael Hermele, who uses it in his research group.
+galley was written by Claude, Anthropic's AI model (working in Claude Cowork), under the direction of Michael Hermele, who uses it in his research group. Agnès Beaudry has contributed to galley, also working with Claude.
 
 ## Requirements
 
@@ -56,7 +56,7 @@ galley path/to/paper.tex      # or: cd into the document's folder and run  galle
 
 galley opens the document in your browser (at `http://127.0.0.1:8765/`, or the next free port). Stop it with Ctrl-C. Running `galley` again for a document that is already open just brings it up in the browser. For safety, galley answers only the window it opened: the link it opens (and prints) carries a key for this run. A bookmark or an old tab from before a restart shows "needs its key"; run `galley` again, or open the printed link. Run it from a terminal where `codex` and `claude` work, since galley uses that terminal's PATH.
 
-**The first time**, galley asks for your name (used in session records) and creates a `galley/` folder next to your main `.tex` file. It then offers to **set up instructions for agents**: a short file saying what the document is, its authors, conventions and related sources, which is included in every request. "Draft with agent" lets the agent read the document and its surroundings and write `galley/instructions.md`, starting with a few questions for you. The draft is saved to the file as soon as it is ready. Edit it in galley (More → Instructions for agents) and Save, or answer some of the questions and click "Revise with agent". You don't have to answer them: agents are told that unanswered questions are open issues, not requests.
+**The first time**, galley asks for your name (used in session records) and creates a `galley/` folder next to your main `.tex` file. It then offers to **set up instructions for agents**: a short file saying what the document is, its authors, conventions and related sources, which is included in every request. "Draft with agent" lets the agent read the document, its folder and the README/AGENTS files around it and write `galley/instructions.md`, starting with a few questions for you. The draft is saved to the file as soon as it is ready, even if you close the window; while it runs, the banner says so (also in a window opened later), and the session record notes when it started and how it ended. "Not now" hides the banner until galley is restarted; "Don't ask again" hides it for this document for good. Edit it in galley (More → Instructions for agents) and Save, or answer some of the questions and click "Revise with agent". You don't have to answer them: agents are told that unanswered questions are open issues, not requests.
 
 **Day to day**
 
@@ -72,7 +72,7 @@ galley opens the document in your browser (at `http://127.0.0.1:8765/`, or the n
 | Stop the agent | **Stop** next to "is working…" in the sidebar |
 | Save a note without an agent | **Comment** |
 | Find the passage the sidebar is discussing | **Show in text** in the sidebar header, or Cmd-Shift-L (Ctrl-Shift-L; shown on the button) |
-| Choose the agent and how hard it thinks | **Agent** and **Thinking** in the top bar |
+| Choose the agent and how hard it thinks | **Agent** and **Thinking** in the top bar; **Fast** (Codex only) for faster answers at a higher price, using Codex's fast service tier |
 | Summarize the session | **Wrap up** (runs in the background; the button shows a spinner until it is done), or type "log this" or "wrap up" |
 | See records, summarize older ones, archive old notes | **More → Session records and notes** |
 | Edit the instructions for agents | **More → Instructions for agents** |
@@ -116,14 +116,14 @@ Everything goes into the `galley/` folder next to your main file, except edits t
 
 If your document is in a Git repository, galley adds a `.gitattributes` line so that `notes.jsonl`, which is append-only, merges cleanly when several people use galley on the same document.
 
-Your personal settings are in `~/.config/galley/config.json`: your name, and optionally your agents' settings. Build commands you have approved are remembered in `~/.config/galley/approvals.json`. galley takes Codex's model from `~/.codex/config.toml` and always passes the model and thinking level explicitly, so records show exactly what was used. To change them, add for example:
+Your personal settings are in `~/.config/galley/config.json`: your name, and optionally your agents' settings. Build commands you have approved are remembered in `~/.config/galley/approvals.json`. galley uses GPT-6.3 Astra (`gpt-6.3-astra`, which needs Codex CLI 0.177.1 or later when you sign in with ChatGPT) for Codex and Claude Opus 5.5 (`claude-opus-5-5`, which needs Claude Code 2.1.280 or later) for Claude Code, and always passes the model, thinking level and speed explicitly, so records show exactly what was used. To change them, add for example:
 
 ```json
 {
   "person": "Ada",
   "agents": {
     "codex": { "model": "<a Codex model name>", "efforts": ["low", "medium", "high"], "default_effort": "medium" },
-    "claude": { "model": "<a Claude model name or alias>" }
+    "claude": { "model": "<a Claude model name or alias>", "default_effort": "high" }
   }
 }
 ```
